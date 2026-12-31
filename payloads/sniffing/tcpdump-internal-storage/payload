@@ -1,0 +1,61 @@
+#!/bin/bash
+# Title: TCPDump with internal storage fallback
+# Author: Natuworkguy, based on Hak5's TCPDump payload
+# Description: Prefer mounted USB storage, with bounded internal capture fallback.
+# Version: 1.0
+# Category: sniffing
+# Target: Packet Squirrel Mark II
+# Net Mode: NAT
+# LEDs: ATTACK during capture, FAIL for storage errors, OFF when stopped.
+# Optional configuration: CAPTURE_NETMODE defaults to NAT.
+CAPTURE_NETMODE=${CAPTURE_NETMODE:-NAT}
+umask 077
+
+if awk '$2 == "/usb" { found=1 } END { exit !found }' /proc/mounts; then
+    dest=/usb/loot/tcpdump
+    internal=0
+else
+    dest=/root/loot/tcpdump
+    internal=1
+    if ! awk '$2 == "/" && ($3 == "overlay" || $1 ~ /^overlayfs:/ || $1 ~ /^\/dev\/(mtdblock|root)/) { ok=1 } END { exit !ok }' /proc/mounts; then
+        LED FAIL
+        exit 1
+    fi
+fi
+
+if [ "$internal" -eq 1 ]; then
+    free_kb=$(df -Pk /root | awk 'NR == 2 {print $4}')
+else
+    free_kb=$(df -Pk /usb | awk 'NR == 2 {print $4}')
+fi
+case "$free_kb" in ''|*[!0-9]*) LED FAIL; exit 1;; esac
+if { [ "$internal" -eq 1 ] && [ "$free_kb" -lt 3072 ]; } || [ "$free_kb" -lt 2048 ]; then
+    LED FAIL
+    exit 1
+fi
+mkdir -p "$dest" || { LED FAIL; exit 1; }
+NETMODE "$CAPTURE_NETMODE"
+sleep 5
+LED ATTACK
+stamp=$(date +%Y%m%d-%H%M%S)_$$
+if [ "$internal" -eq 1 ]; then
+    # Rotate within one 1 MB file to limit flash consumption.
+    tcpdump -i any -s 0 -C 1 -W 1 -w "$dest/dump_$stamp.pcap" >/dev/null 2>&1 &
+else
+    tcpdump -i any -s 0 -w "$dest/dump_$stamp.pcap" >/dev/null 2>&1 &
+fi
+capture=$!
+NO_LED=true BUTTON &
+button=$!
+while kill -0 "$capture" 2>/dev/null && kill -0 "$button" 2>/dev/null; do
+    free_kb=$(df -Pk "$dest" | awk 'NR == 2 {print $4}')
+    case "$free_kb" in ''|*[!0-9]*) break;; esac
+    [ "$free_kb" -ge 2048 ] || break
+    sleep 1
+done
+kill -INT "$capture" 2>/dev/null
+wait "$capture" 2>/dev/null
+kill "$button" 2>/dev/null
+wait "$button" 2>/dev/null
+sync
+LED OFF
